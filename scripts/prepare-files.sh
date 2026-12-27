@@ -55,7 +55,10 @@ MAOFAN_DATA_URL="$(find_asset_url "$MAOFAN_JSON" '^maofan-data_.*_all\.ipk$')"
 MAOFAN_APP_URL="$(find_asset_url "$MAOFAN_JSON" '^luci-app-maofan_.*_all\.ipk$')"
 MAOFAN_THEME_URL="$(find_asset_url "$MAOFAN_JSON" '^luci-theme-maofan_.*_all\.ipk$')"
 MAOFAN_STUN_URL="$(find_asset_url "$MAOFAN_JSON" '^maofan-stun-linux-amd64$')"
-MAOFAN_SHA_URL="$(find_asset_url "$MAOFAN_JSON" '^SHA256SUMS(\.txt)?$')"
+MAOFAN_SHA_URL="$(find_asset_url "$MAOFAN_JSON" '^SHA256SUMS\.txt$')"
+if [ -z "$MAOFAN_SHA_URL" ]; then
+	MAOFAN_SHA_URL="$(find_asset_url "$MAOFAN_JSON" '^SHA256SUMS$')"
+fi
 
 for u in "$MAOFAN_DATA_URL" "$MAOFAN_APP_URL" "$MAOFAN_THEME_URL" "$MAOFAN_STUN_URL"; do
 	[ -n "$u" ] || { echo "[prepare] ERROR: Missing expected MaoFan release asset!" >&2; exit 1; }
