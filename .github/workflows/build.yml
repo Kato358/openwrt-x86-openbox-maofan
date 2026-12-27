@@ -142,7 +142,6 @@ jobs:
             kmod-r8125 \
             kmod-r8126 \
             kmod-r8168 \
-            kmod-usb-net-rtl8152 \
             kmod-usb-net-asix-ax88179 \
             ${EXTRA_PACKAGES} \
           "
