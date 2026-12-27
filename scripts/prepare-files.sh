@@ -117,7 +117,7 @@ OB_JSON="$(gh_api_get "https://api.github.com/repos/liandu2024/Open-Box/releases
 OB_TAG="$(printf '%s' "$OB_JSON" | jq -r '.tag_name')"
 echo "[prepare] Open-Box version: ${OB_TAG}"
 
-OB_TAR_URL="$(find_asset_url "$OB_JSON" '^open-box-v.*-linux-x64\.tar\.gz$')"
+OB_TAR_URL="$(find_asset_url "$OB_JSON" "^open-box-${OB_TAG}-linux-x64\\.tar\\.gz$")"
 if [ -z "$OB_TAR_URL" ]; then
 	OB_TAR_URL="$(find_asset_url "$OB_JSON" '^open-box-linux-x64\.tar\.gz$')"
 fi
