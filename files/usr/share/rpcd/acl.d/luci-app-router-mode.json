@@ -1,0 +1,21 @@
+{
+	"luci-app-router-mode": {
+		"description": "Grant access to router-mode switcher (Main / Bypass)",
+		"read": {
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"file": {
+				"/usr/bin/router-mode": [ "exec" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"file": {
+				"/usr/bin/router-mode": [ "exec" ]
+			}
+		}
+	}
+}

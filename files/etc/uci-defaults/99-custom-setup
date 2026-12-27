@@ -1,0 +1,50 @@
+#!/bin/sh
+# First-boot initialization for ImmortalWrt x86_64 minimal build (MaoFan + Open-Box)
+
+# 1. Basic system localization
+uci set system.@system[0].hostname='OpenWrt-x86'
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci set system.@system[0].timezone='CST-8'
+uci commit system
+
+# 2. LuCI Chinese language & MaoFan default theme
+uci set luci.main.lang='zh_cn'
+uci set luci.themes.Maofan='/luci-static/maofan'
+uci set luci.main.mediaurlbase='/luci-static/maofan'
+uci commit luci
+
+# 3. Enable lightweight services (MaoFan collector, nlbwmon, irqbalance, Open-Box panel)
+[ -x /etc/init.d/maofan-collector ] && /etc/init.d/maofan-collector enable >/dev/null 2>&1 || true
+[ -x /etc/init.d/nlbwmon ] && /etc/init.d/nlbwmon enable >/dev/null 2>&1 || true
+[ -x /etc/init.d/irqbalance ] && /etc/init.d/irqbalance enable >/dev/null 2>&1 || true
+# Only enable Open-Box web panel on boot; proxy core stays stopped until user configures nodes
+[ -x /etc/init.d/openbox-panel ] && /etc/init.d/openbox-panel enable >/dev/null 2>&1 || true
+
+# 4. Enable BBR congestion control if supported
+if [ -f /proc/sys/net/ipv4/tcp_available_congestion_control ] && grep -q bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+	grep -q '^net.ipv4.tcp_congestion_control=' /etc/sysctl.conf 2>/dev/null || echo 'net.ipv4.tcp_congestion_control=bbr' >> /etc/sysctl.conf
+fi
+
+# 5. Optional build-time preset (bypass or custom LAN IP)
+mkdir -p /etc/router-mode
+if [ -f /etc/router-mode/preset.conf ]; then
+	# shellcheck disable=SC1091
+	. /etc/router-mode/preset.conf
+	if [ "${PRESET_MODE:-main}" = "bypass" ] && [ -n "${PRESET_LAN_IP:-}" ] && [ -n "${PRESET_GATEWAY:-}" ]; then
+		/usr/bin/router-mode bypass "$PRESET_LAN_IP" "$PRESET_GATEWAY" --dhcp "${PRESET_DHCP:-0}" --all-ports 1 >/dev/null 2>&1 || true
+	elif [ -n "${PRESET_LAN_IP:-}" ]; then
+		uci set network.lan.ipaddr="$PRESET_LAN_IP"
+		uci commit network
+		printf 'main\n' > /etc/router-mode/mode
+	else
+		printf 'main\n' > /etc/router-mode/mode
+	fi
+	rm -f /etc/router-mode/preset.conf
+else
+	printf 'main\n' > /etc/router-mode/mode
+fi
+
+# 6. Clear LuCI caches so MaoFan & Open-Box & Mode Switcher menus appear immediately
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+
+exit 0

@@ -1,0 +1,393 @@
+#!/bin/sh
+# Minimal CLI & LuCI backend to switch between Main Router and Bypass (Side-Router) mode.
+# POSIX sh (compatible with OpenWrt / ImmortalWrt ash).
+
+set -eu
+
+STATE_DIR="/etc/router-mode"
+BACKUP_DIR="${STATE_DIR}/backup-main"
+MODE_FILE="${STATE_DIR}/mode"
+
+usage() {
+	cat <<'EOF'
+用法:
+  router-mode status [--json]
+  router-mode bypass <旁路由IP> <主路由网关> [--netmask <掩码>] [--dns <DNS>] [--dhcp <0|1>] [--all-ports <0|1>] [--async]
+  router-mode main [--ip <LAN_IP>] [--async]
+
+示例:
+  # 切换为旁路由（IP 192.168.1.2，主路由 192.168.1.1，关闭 DHCP，所有网口桥接进 LAN，开启 LAN 伪装）
+  router-mode bypass 192.168.1.2 192.168.1.1
+
+  # 切换为旁路由并由旁路由接管 DHCP（请同时关闭主路由 DHCP）
+  router-mode bypass 192.168.1.2 192.168.1.1 --dhcp 1
+
+  # 恢复为主路由模式（默认 LAN IP 192.168.1.1）
+  router-mode main
+EOF
+}
+
+is_ipv4() {
+	case "$1" in
+		*[!0-9.]*|""|.*|*.|*..*) return 1 ;;
+	esac
+	old_ifs="$IFS"
+	IFS='.'
+	set -- $1
+	IFS="$old_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for oct in "$1" "$2" "$3" "$4"; do
+		[ -n "$oct" ] || return 1
+		[ "$oct" -ge 0 ] 2>/dev/null && [ "$oct" -le 255 ] 2>/dev/null || return 1
+	done
+	return 0
+}
+
+find_lan_zone_idx() {
+	i=0
+	while name="$(uci -q get "firewall.@zone[$i].name")"; do
+		if [ "$name" = "lan" ]; then
+			printf '%s\n' "$i"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+find_br_lan_dev_idx() {
+	i=0
+	while name="$(uci -q get "network.@device[$i].name")"; do
+		if [ "$name" = "br-lan" ]; then
+			printf '%s\n' "$i"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+list_physical_eth_ports() {
+	ports=""
+	for p in /sys/class/net/*; do
+		[ -e "$p" ] || continue
+		dev="$(basename "$p")"
+		case "$dev" in
+			lo|br-*|docker*|veth*|tun*|tap*|utun*|wg*|tailscale*|zt*|virbr*|sit*|gre*|ip6*) continue ;;
+		esac
+		# Only include real physical NICs (backed by /sys/class/net/<dev>/device)
+		[ -e "$p/device" ] || continue
+		# Skip wireless interfaces
+		[ -d "$p/wireless" ] && continue
+		ports="${ports:+$ports }$dev"
+	done
+	printf '%s\n' "$ports"
+}
+
+detect_mode() {
+	if [ -f "$MODE_FILE" ]; then
+		m="$(cat "$MODE_FILE" 2>/dev/null | tr -d ' \r\n')"
+		if [ "$m" = "bypass" ] || [ "$m" = "main" ]; then
+			printf '%s\n' "$m"
+			return 0
+		fi
+	fi
+	gw="$(uci -q get network.lan.gateway || true)"
+	wan_dis="$(uci -q get network.wan.disabled || true)"
+	if [ -n "$gw" ] && [ "$wan_dis" = "1" ]; then
+		printf 'bypass\n'
+	else
+		printf 'main\n'
+	fi
+}
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+do_status() {
+	json_mode=0
+	[ "${1:-}" = "--json" ] && json_mode=1
+
+	mode="$(detect_mode)"
+	lan_ip="$(uci -q get network.lan.ipaddr || true)"
+	lan_ip="$(printf '%s' "$lan_ip" | awk '{print $1}' | cut -d/ -f1)"
+	netmask="$(uci -q get network.lan.netmask || printf '255.255.255.0')"
+	gateway="$(uci -q get network.lan.gateway || true)"
+	dns="$(uci -q get network.lan.dns || true)"
+	dhcp_ignore="$(uci -q get dhcp.lan.ignore || printf '0')"
+	[ "$dhcp_ignore" = "1" ] && dhcp_enabled=0 || dhcp_enabled=1
+
+	lan_masq=0
+	if zidx="$(find_lan_zone_idx)"; then
+		mval="$(uci -q get "firewall.@zone[$zidx].masq" || printf '0')"
+		[ "$mval" = "1" ] && lan_masq=1
+	fi
+
+	wan_disabled=0
+	if ! uci -q get network.wan >/dev/null 2>&1 || [ "$(uci -q get network.wan.disabled || printf '0')" = "1" ]; then
+		wan_disabled=1
+	fi
+
+	br_ports=""
+	if bidx="$(find_br_lan_dev_idx)"; then
+		br_ports="$(uci -q get "network.@device[$bidx].ports" || true)"
+	fi
+	phys_ports="$(list_physical_eth_ports)"
+
+	ob_port="$(cat /opt/open-box/data/panel-port 2>/dev/null | tr -dc '0-9' || true)"
+	[ -n "$ob_port" ] || ob_port="3036"
+	ob_panel_running=0
+	if pgrep -f '/opt/open-box' >/dev/null 2>&1; then
+		ob_panel_running=1
+	fi
+
+	if [ "$json_mode" -eq 1 ]; then
+		printf '{'
+		printf '"mode":"%s",' "$(json_escape "$mode")"
+		printf '"lan_ip":"%s",' "$(json_escape "$lan_ip")"
+		printf '"netmask":"%s",' "$(json_escape "$netmask")"
+		printf '"gateway":"%s",' "$(json_escape "$gateway")"
+		printf '"dns":"%s",' "$(json_escape "$dns")"
+		printf '"dhcp_enabled":%s,' "$dhcp_enabled"
+		printf '"lan_masq":%s,' "$lan_masq"
+		printf '"wan_disabled":%s,' "$wan_disabled"
+		printf '"br_ports":"%s",' "$(json_escape "$br_ports")"
+		printf '"phys_ports":"%s",' "$(json_escape "$phys_ports")"
+		printf '"openbox_port":"%s",' "$(json_escape "$ob_port")"
+		printf '"openbox_panel_running":%s' "$ob_panel_running"
+		printf '}\n'
+	else
+		echo "当前运行模式 : $mode ($([ "$mode" = "bypass" ] && echo "旁路由" || echo "主路由"))"
+		echo "LAN IP       : ${lan_ip:-未设置} / ${netmask}"
+		echo "默认网关     : ${gateway:-无（主路由模式）}"
+		echo "上游 DNS     : ${dns:-自动}"
+		echo "LAN DHCP     : $([ "$dhcp_enabled" -eq 1 ] && echo "已开启" || echo "已关闭")"
+		echo "LAN 伪装 NAT : $([ "$lan_masq" -eq 1 ] && echo "已开启" || echo "已关闭")"
+		echo "WAN 接口状态 : $([ "$wan_disabled" -eq 1 ] && echo "已禁用" || echo "已启用")"
+		echo "br-lan 网口  : ${br_ports:-默认}"
+		echo "物理网口列表 : ${phys_ports:-未检测到}"
+		echo "Open-Box 面板: http://${lan_ip:-192.168.1.1}:${ob_port}"
+	fi
+}
+
+backup_main_once() {
+	if [ ! -d "$BACKUP_DIR" ]; then
+		mkdir -p "$BACKUP_DIR"
+		cp -p /etc/config/network "$BACKUP_DIR/network" 2>/dev/null || true
+		cp -p /etc/config/dhcp "$BACKUP_DIR/dhcp" 2>/dev/null || true
+		cp -p /etc/config/firewall "$BACKUP_DIR/firewall" 2>/dev/null || true
+	fi
+}
+
+reload_services() {
+	async_mode="$1"
+	if [ "$async_mode" -eq 1 ]; then
+		(
+			sleep 2
+			/etc/init.d/network reload >/dev/null 2>&1 || true
+			/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+			/etc/init.d/firewall restart >/dev/null 2>&1 || true
+			[ -x /etc/init.d/maofan-collector ] && /etc/init.d/maofan-collector restart >/dev/null 2>&1 || true
+		) >/dev/null 2>&1 &
+	else
+		/etc/init.d/network reload >/dev/null 2>&1 || true
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+		/etc/init.d/firewall restart >/dev/null 2>&1 || true
+		[ -x /etc/init.d/maofan-collector ] && /etc/init.d/maofan-collector restart >/dev/null 2>&1 || true
+	fi
+}
+
+do_bypass() {
+	[ "$#" -ge 2 ] || { echo "错误：请提供 <旁路由IP> 和 <主路由网关>" >&2; usage >&2; exit 1; }
+	ip="$1"
+	gw="$2"
+	shift 2
+
+	netmask="255.255.255.0"
+	dns=""
+	dhcp="0"
+	all_ports="1"
+	async_mode=0
+
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--netmask) netmask="$2"; shift 2 ;;
+			--dns) dns="$2"; shift 2 ;;
+			--dhcp) dhcp="$2"; shift 2 ;;
+			--all-ports) all_ports="$2"; shift 2 ;;
+			--async) async_mode=1; shift ;;
+			*) echo "未知参数: $1" >&2; exit 1 ;;
+		esac
+	done
+
+	is_ipv4 "$ip" || { echo "错误：无效的旁路由 IPv4 地址: $ip" >&2; exit 1; }
+	is_ipv4 "$gw" || { echo "错误：无效的主路由网关 IPv4 地址: $gw" >&2; exit 1; }
+	is_ipv4 "$netmask" || { echo "错误：无效的子网掩码: $netmask" >&2; exit 1; }
+	[ "$ip" != "$gw" ] || { echo "错误：旁路由 IP 不能与主路由网关相同" >&2; exit 1; }
+
+	[ -n "$dns" ] || dns="$gw"
+	is_ipv4 "$dns" || { echo "错误：无效的 DNS IPv4 地址: $dns" >&2; exit 1; }
+
+	backup_main_once
+	mkdir -p "$STATE_DIR"
+
+	# 1. Configure LAN as static uplink to main router
+	uci set network.lan.proto='static'
+	uci set network.lan.ipaddr="$ip"
+	uci set network.lan.netmask="$netmask"
+	uci set network.lan.gateway="$gw"
+	uci -q delete network.lan.dns || true
+	uci add_list network.lan.dns="$dns"
+	uci set network.lan.delegate='0'
+
+	# 2. Disable WAN / WAN6 so there is no conflicting default route and MaoFan auto-enters bypass mode
+	if uci -q get network.wan >/dev/null 2>&1; then
+		uci set network.wan.disabled='1'
+		uci set network.wan.auto='0'
+	fi
+	if uci -q get network.wan6 >/dev/null 2>&1; then
+		uci set network.wan6.disabled='1'
+		uci set network.wan6.auto='0'
+	fi
+
+	# 3. Optionally bridge all physical Ethernet ports into br-lan (any port works as LAN)
+	if [ "$all_ports" = "1" ]; then
+		phys="$(list_physical_eth_ports)"
+		if [ -n "$phys" ]; then
+			if bidx="$(find_br_lan_dev_idx)"; then
+				uci -q delete "network.@device[$bidx].ports" || true
+				for dev in $phys; do
+					uci add_list "network.@device[$bidx].ports=$dev"
+				done
+			fi
+		fi
+	fi
+
+	# 4. Configure DHCP on LAN
+	if [ "$dhcp" = "1" ]; then
+		uci set dhcp.lan.ignore='0'
+		uci set dhcp.lan.force='1'
+		uci set dhcp.lan.dynamicdhcp='1'
+		uci -q delete dhcp.lan.dhcp_option || true
+		uci add_list dhcp.lan.dhcp_option="3,$ip"
+		uci add_list dhcp.lan.dhcp_option="6,$ip"
+	else
+		uci set dhcp.lan.ignore='1'
+		uci -q delete dhcp.lan.force || true
+		uci -q delete dhcp.lan.dhcp_option || true
+		uci set dhcp.lan.dynamicdhcp='0'
+	fi
+	uci set dhcp.lan.dhcpv6='disabled'
+	uci set dhcp.lan.ra='disabled'
+	uci set dhcp.lan.ndp='disabled'
+
+	# 5. Enable LAN Masquerading (required for Open-Box side-router traffic)
+	if zidx="$(find_lan_zone_idx)"; then
+		uci set "firewall.@zone[$zidx].masq=1"
+		uci set "firewall.@zone[$zidx].mtu_fix=1"
+		uci set "firewall.@zone[$zidx].input=ACCEPT"
+		uci set "firewall.@zone[$zidx].output=ACCEPT"
+		uci set "firewall.@zone[$zidx].forward=ACCEPT"
+	fi
+
+	uci commit network
+	uci commit dhcp
+	uci commit firewall
+
+	printf 'bypass\n' > "$MODE_FILE"
+	reload_services "$async_mode"
+
+	echo "已切换为【旁路由模式】："
+	echo "  后台地址: http://${ip}/"
+	echo "  Open-Box: http://${ip}:$(cat /opt/open-box/data/panel-port 2>/dev/null | tr -dc '0-9' || echo 3036)"
+	echo "  主路由网关: ${gw} | DNS: ${dns} | DHCP: $([ "$dhcp" = "1" ] && echo "开启(旁路由接管)" || echo "关闭")"
+}
+
+do_main() {
+	lan_ip=""
+	async_mode=0
+
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--ip) lan_ip="$2"; shift 2 ;;
+			--async) async_mode=1; shift ;;
+			*)
+				if [ -z "$lan_ip" ] && is_ipv4 "$1"; then
+					lan_ip="$1"
+					shift
+				else
+					echo "未知参数: $1" >&2
+					exit 1
+				fi
+				;;
+		esac
+	done
+
+	if [ -n "$lan_ip" ]; then
+		is_ipv4 "$lan_ip" || { echo "错误：无效的 LAN IPv4 地址: $lan_ip" >&2; exit 1; }
+	fi
+
+	mkdir -p "$STATE_DIR"
+
+	if [ -d "$BACKUP_DIR" ] && [ -f "$BACKUP_DIR/network" ]; then
+		cp -p "$BACKUP_DIR/network" /etc/config/network
+		[ -f "$BACKUP_DIR/dhcp" ] && cp -p "$BACKUP_DIR/dhcp" /etc/config/dhcp
+		[ -f "$BACKUP_DIR/firewall" ] && cp -p "$BACKUP_DIR/firewall" /etc/config/firewall
+		if [ -n "$lan_ip" ]; then
+			uci set network.lan.ipaddr="$lan_ip"
+			uci commit network
+		fi
+	else
+		target_ip="${lan_ip:-192.168.1.1}"
+		uci set network.lan.proto='static'
+		uci set network.lan.ipaddr="$target_ip"
+		uci set network.lan.netmask='255.255.255.0'
+		uci -q delete network.lan.gateway || true
+		uci -q delete network.lan.dns || true
+		uci -q delete network.lan.delegate || true
+
+		if uci -q get network.wan >/dev/null 2>&1; then
+			uci -q delete network.wan.disabled || true
+			uci set network.wan.auto='1'
+		fi
+		if uci -q get network.wan6 >/dev/null 2>&1; then
+			uci -q delete network.wan6.disabled || true
+			uci set network.wan6.auto='1'
+		fi
+
+		uci set dhcp.lan.ignore='0'
+		uci set dhcp.lan.dynamicdhcp='1'
+		uci -q delete dhcp.lan.force || true
+		uci -q delete dhcp.lan.dhcp_option || true
+		uci set dhcp.lan.dhcpv6='server'
+		uci set dhcp.lan.ra='server'
+
+		if zidx="$(find_lan_zone_idx)"; then
+			uci set "firewall.@zone[$zidx].masq=0"
+		fi
+
+		uci commit network
+		uci commit dhcp
+		uci commit firewall
+	fi
+
+	final_ip="$(uci -q get network.lan.ipaddr | awk '{print $1}' | cut -d/ -f1)"
+	printf 'main\n' > "$MODE_FILE"
+	reload_services "$async_mode"
+
+	echo "已恢复为【主路由模式】："
+	echo "  后台地址: http://${final_ip:-192.168.1.1}/"
+}
+
+cmd="${1:-}"
+[ -n "$cmd" ] || { usage; exit 0; }
+shift
+
+case "$cmd" in
+	status) do_status "$@" ;;
+	bypass) do_bypass "$@" ;;
+	main) do_main "$@" ;;
+	-h|--help|help) usage ;;
+	*) echo "未知命令: $cmd" >&2; usage >&2; exit 1 ;;
+esac

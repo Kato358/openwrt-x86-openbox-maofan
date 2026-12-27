@@ -1,0 +1,215 @@
+name: Build Minimal ImmortalWrt x86_64 Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      immortalwrt_version:
+        description: 'ImmortalWrt 正式版本号'
+        required: true
+        default: '25.12.2'
+        type: string
+      rootfs_size_mb:
+        description: '根分区大小 (MB，Open-Box 建议 >= 512，默认 1024)'
+        required: true
+        default: '1024'
+        type: string
+      openbox_port:
+        description: 'Open-Box 面板默认端口'
+        required: true
+        default: '3036'
+        type: string
+      preset_mode:
+        description: '首次启动默认网络模式（刷完后仍可随时通过 Web/命令切换）'
+        required: true
+        default: 'main'
+        type: choice
+        options:
+          - main
+          - bypass
+      preset_lan_ip:
+        description: '可选：预置 LAN IP（留空保持默认 192.168.1.1；选 bypass 时必填，如 192.168.1.2）'
+        required: false
+        default: ''
+        type: string
+      preset_gateway:
+        description: '可选：预置主路由网关 IP（选 bypass 时必填，如 192.168.1.1）'
+        required: false
+        default: ''
+        type: string
+      preset_dhcp:
+        description: '旁路由模式下是否由旁路由接管 DHCP（默认关闭）'
+        required: false
+        default: false
+        type: boolean
+      extra_packages:
+        description: '可选：额外追加的软件包（空格分隔，如 qemu-ga 或 open-vm-tools）'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: '构建完成后自动发布到 GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      IMMORTALWRT_VERSION: ${{ inputs.immortalwrt_version || '25.12.2' }}
+      ROOTFS_SIZE_MB: ${{ inputs.rootfs_size_mb || '1024' }}
+      OPENBOX_PORT: ${{ inputs.openbox_port || '3036' }}
+      PRESET_MODE: ${{ inputs.preset_mode || 'main' }}
+      PRESET_LAN_IP: ${{ inputs.preset_lan_ip || '' }}
+      PRESET_GATEWAY: ${{ inputs.preset_gateway || '' }}
+      PRESET_DHCP: ${{ inputs.preset_dhcp == true && '1' || '0' }}
+      EXTRA_PACKAGES: ${{ inputs.extra_packages || '' }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential ca-certificates curl file gawk gettext jq \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd
+
+      - name: Download & verify ImmortalWrt x86/64 ImageBuilder
+        run: |
+          BASE_URL="https://downloads.immortalwrt.org/releases/${IMMORTALWRT_VERSION}/targets/x86/64"
+          IB_ARCHIVE="immortalwrt-imagebuilder-${IMMORTALWRT_VERSION}-x86-64.Linux-x86_64.tar.zst"
+          echo "Downloading ${BASE_URL}/${IB_ARCHIVE} ..."
+          curl -fsSL --retry 3 -o "${IB_ARCHIVE}" "${BASE_URL}/${IB_ARCHIVE}"
+          curl -fsSL --retry 3 -o sha256sums "${BASE_URL}/sha256sums"
+          grep "${IB_ARCHIVE}" sha256sums | sha256sum -c -
+          mkdir -p imagebuilder
+          tar --zstd -xf "${IB_ARCHIVE}" -C imagebuilder --strip-components=1
+          rm -f "${IB_ARCHIVE}" sha256sums
+
+      - name: Prepare MaoFan + Open-Box + Mode Switcher overlay
+        run: |
+          chmod +x scripts/prepare-files.sh
+          ./scripts/prepare-files.sh "${GITHUB_WORKSPACE}/build_files"
+
+      - name: Build minimal x86_64 firmware images (Legacy + UEFI SquashFS)
+        run: |
+          cd imagebuilder
+
+          # Set RootFS partition size (squashfs + writable overlay) and enable BIOS + UEFI images
+          sed -i "s/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=${ROOTFS_SIZE_MB}/" .config
+          grep -q '^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config || echo "CONFIG_TARGET_ROOTFS_PARTSIZE=${ROOTFS_SIZE_MB}" >> .config
+          sed -i 's/^# CONFIG_GRUB_IMAGES is not set/CONFIG_GRUB_IMAGES=y/' .config
+          sed -i 's/^# CONFIG_GRUB_EFI_IMAGES is not set/CONFIG_GRUB_EFI_IMAGES=y/' .config
+          sed -i 's/^# CONFIG_TARGET_ROOTFS_SQUASHFS is not set/CONFIG_TARGET_ROOTFS_SQUASHFS=y/' .config
+          # Disable ext4 images to speed up build and keep release clean (SquashFS supports factory reset & overlay)
+          sed -i 's/^CONFIG_TARGET_ROOTFS_EXT4FS=y/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/' .config
+
+          # Minimal, stable, low-footprint package set (NO Docker, NO NAS/Samba, NO conflicting proxy apps)
+          PACKAGES=" \
+            luci \
+            luci-i18n-base-zh-cn \
+            luci-i18n-firewall-zh-cn \
+            luci-i18n-package-manager-zh-cn \
+            luci-app-ttyd \
+            luci-i18n-ttyd-zh-cn \
+            -dnsmasq \
+            dnsmasq-full \
+            curl \
+            ca-bundle \
+            ip-full \
+            kmod-tun \
+            kmod-nft-queue \
+            kmod-nft-nat \
+            kmod-veth \
+            kmod-tcp-bbr \
+            nlbwmon \
+            lm-sensors \
+            kmod-hwmon-coretemp \
+            kmod-hwmon-nct6775 \
+            irqbalance \
+            htop \
+            kmod-e1000e \
+            kmod-igb \
+            kmod-igc \
+            kmod-ixgbe \
+            kmod-i40e \
+            kmod-r8125 \
+            kmod-r8126 \
+            kmod-r8168 \
+            kmod-usb-net-rtl8152 \
+            kmod-usb-net-asix-ax88179 \
+            ${EXTRA_PACKAGES} \
+          "
+
+          make image \
+            PROFILE="generic" \
+            PACKAGES="${PACKAGES}" \
+            FILES="${GITHUB_WORKSPACE}/build_files" \
+            ROOTFS_PARTSIZE="${ROOTFS_SIZE_MB}"
+
+      - name: Collect firmware images & generate checksums
+        run: |
+          OUT="${GITHUB_WORKSPACE}/release_assets"
+          mkdir -p "${OUT}"
+          IMG_DIR="imagebuilder/bin/targets/x86/64"
+          ls -lh "${IMG_DIR}"
+
+          cp "${IMG_DIR}"/*-squashfs-combined.img.gz "${OUT}/"
+          cp "${IMG_DIR}"/*-squashfs-combined-efi.img.gz "${OUT}/"
+
+          # Verify both expected images were produced and are non-empty
+          test -s "${OUT}"/*-squashfs-combined.img.gz
+          test -s "${OUT}"/*-squashfs-combined-efi.img.gz
+
+          (cd "${OUT}" && sha256sum *.img.gz > sha256sums.txt)
+          cat "${OUT}/sha256sums.txt"
+
+          BUILD_TAG="v${IMMORTALWRT_VERSION}-$(date -u +%Y%m%d-%H%M)"
+          echo "BUILD_TAG=${BUILD_TAG}" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-${{ env.IMMORTALWRT_VERSION }}-x86_64-maofan-openbox
+          path: release_assets/*
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > release_notes.md <<EOF
+          ## 极简 x86_64 软路由固件（ImmortalWrt ${IMMORTALWRT_VERSION}）
+
+          基于官方 **ImmortalWrt ${IMMORTALWRT_VERSION}** ImageBuilder 打包，纯净无 Docker / NAS 等冗余组件，开箱内置：
+          - **主题与仪表盘**：[huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) \`${MAOFAN_TAG}\`（默认启用，含 \`maofan-stun\` 与 \`nlbwmon\`）
+          - **透明代理**：[liandu2024/Open-Box](https://github.com/liandu2024/Open-Box) \`${OPENBOX_TAG}\`（面板端口 \`${OPENBOX_PORT}\`，仅自启面板，内核在配置节点后手动启动）
+          - **主/旁路由一键切换**：支持 Web（\`网络 → 模式切换\`）与命令行（\`router-mode\`）随时切换
+          - **物理机网卡驱动**：内置 Intel（e1000e / igb / igc 2.5G / ixgbe / i40e）、Realtek（r8168 / r8125 2.5G / r8126 5G）及常见 USB 有线网卡驱动
+          - **磁盘与引导**：RootFS \`${ROOTFS_SIZE_MB} MB\` SquashFS，同时提供 Legacy BIOS（\`combined.img.gz\`）与 UEFI（\`combined-efi.img.gz\`）双镜像
+
+          ### 首次使用
+          1. **写盘**：UEFI 引导请下载 \`*-squashfs-combined-efi.img.gz\`，传统 BIOS 请下载 \`*-squashfs-combined.img.gz\`，使用 Rufus / balenaEtcher 写入 U 盘或硬盘。
+          2. **登录后台**：默认管理地址 \`http://${PRESET_LAN_IP:-192.168.1.1}/\`（用户名 \`root\`，初始密码为空，登录后请立即设置密码）。
+          3. **切换为旁路由模式**（二选一）：
+             - **Web 界面**：进入「**网络 → 模式切换**」，填写旁路由 IP 和主路由网关后一键应用。
+             - **SSH / 网页终端**：执行 \`router-mode bypass <旁路由IP> <主路由网关>\`（恢复主路由执行 \`router-mode main\`）。
+          4. **配置 Open-Box**：访问 \`http://<路由器IP>:${OPENBOX_PORT}\` 设置首次面板密码并导入订阅。
+
+          ### SHA256 校验
+          \`\`\`
+          $(cat release_assets/sha256sums.txt)
+          \`\`\`
+          EOF
+
+          gh release create "${BUILD_TAG}" \
+            release_assets/* \
+            --title "ImmortalWrt ${IMMORTALWRT_VERSION} x86_64 (MaoFan ${MAOFAN_TAG} + Open-Box ${OPENBOX_TAG})" \
+            --notes-file release_notes.md
